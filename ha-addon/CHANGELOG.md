@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.0.25.15] - 2026-12-01
+
+### Added
+- **Axle VPP Export Maximizer (`simulation.py`, `optimiser.py`)**:
+  - Axle pre-charge now sorts equal-price pre-Axle slots **latest-first** and includes a hold slot right up to `T=0`, ensuring the battery enters every £1.00/kWh Axle export at **100% SoC** (preventing pre-event battery drain like Fri 27 Nov `96% → 76%`).
+  - Added `compute_next_sleep_slice()` in `optimiser.py` so the 5-minute polling loop wakes up at the **exact `T=0` start second** of an Axle export (firing `/forceExport` at `15:00:00` sharp instead of 4 minutes late, capturing all 60/60 minutes).
+  - Added `optimiser_wakeup` to the automated AST mutation smoke gate (`scripts/run_mutation_tests.py`).
+- **Daily Min/Max SoC Audit Telemetry (`simulation.py`, `llm.py`)**:
+  - Tracks `min_soc_today` and `max_soc_today` in `daily_stats` on every monitor tick and passes the full daily SoC range into ChatGPT's 23:00 daily summary prompt.
+
+### Fixed
+- **Suppress False Mid-Charge SoC Drift & Duplicate Same-Tick Re-Plans (`simulation.py`, `optimiser.py`)**:
+  - `planned_soc_schedule` entries now record `charging: bool`; `run_light_monitor()` skips downward drift alerts while actively inside a scheduled charge slot, and `optimiser.py` skips redundant same-tick monitor calls immediately after an event-triggered re-plan.
+- **Sunny Winter Daytime Classification (`simulation.py`)**:
+  - Lowered daytime (`07:00–16:00`) `HIGH_SOLAR_SELF_CONSUMPTION` solar total threshold from `15.0` → `8.0 kWh` when `surplus >= deficit`, preventing wasted `25.8p/kWh` daytime grid charges on sunny winter mornings (while preserving full `02:00–05:00` `15.6p` overnight winter charging).
+
+### Senior Developer Review
+- **Axle Revenue & Winter Efficiency**: Eliminates both the pre-event SoC gap and the 4-minute `/forceExport` delay, stops false mid-charge drift thrashing, and prevents unnecessary `25.8p` daytime charging on bright winter days.
+- **Verification**: Full pre-commit verification gate (`scripts/verify_commit.py`, including AST mutation smoke gate) and all 230+ pytest tests passed 100%.
+
 ## [1.0.25.14] - 2026-11-27
 
 ### Added

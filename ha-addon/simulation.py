@@ -318,18 +318,38 @@ async def run_light_monitor():
             logging.warning("Could not read SoC from GivTCP.")
             return False
 
+        # Track daily min/max SoC for accurate 23:00 end-of-day audit reporting
+        try:
+            load_stats_fn = getattr(opt, 'load_daily_stats', state.load_daily_stats)
+            save_stats_fn = getattr(opt, 'save_daily_stats', state.save_daily_stats)
+            today_str = datetime.now().astimezone().strftime('%Y-%m-%d')
+            d_stats = load_stats_fn()
+            if isinstance(d_stats, dict) and d_stats.get('date') == today_str:
+                prev_min = d_stats.get('min_soc_today')
+                prev_max = d_stats.get('max_soc_today')
+                new_min = realtime_soc if prev_min is None else min(prev_min, realtime_soc)
+                new_max = realtime_soc if prev_max is None else max(prev_max, realtime_soc)
+                if new_min != prev_min or new_max != prev_max:
+                    d_stats['min_soc_today'] = new_min
+                    d_stats['max_soc_today'] = new_max
+                    save_stats_fn(d_stats)
+        except Exception:
+            pass
+
         cur_state = load_state_fn()
         planned_schedule = cur_state.get("planned_soc_schedule", [])
         now_utc = datetime.now(timezone.utc)
         drift_threshold = float(getattr(config, 'SOC_DRIFT_THRESHOLD_PCT', 15.0) if config else 15.0)
 
         current_planned = None
+        is_active_charge_slot = False
         parse_iso_fn = getattr(opt, 'parse_utc_iso', tariffs.parse_utc_iso)
         for item in planned_schedule:
             p_start = parse_iso_fn(item['start'])
             p_end = parse_iso_fn(item['end'])
             if p_start <= now_utc < p_end:
                 current_planned = item.get('soc')
+                is_active_charge_slot = bool(item.get('charging', False))
                 break
 
         now_time_str = datetime.now().astimezone().strftime("%H:%M:%S")
@@ -345,7 +365,12 @@ async def run_light_monitor():
 
         if current_planned is not None:
             drift = abs(realtime_soc - current_planned)
-            if drift > drift_threshold:
+            if is_active_charge_slot and realtime_soc <= current_planned:
+                logging.info(
+                    f"⏰ [{now_time_str}] ⚡ Active charge slot in progress: live SoC ({realtime_soc}%) "
+                    f"climbing toward slot target ({current_planned:.0f}%) — skipping mid-charge drift re-plan."
+                )
+            elif drift > drift_threshold:
                 logging.warning(
                     f"⏰ [{now_time_str}] ⚡ SoC DRIFT ALERT: real-time SoC ({realtime_soc}%) vs planned SoC ({current_planned:.0f}%) "
                     f"differs by {drift:.1f}% (> threshold {drift_threshold:.1f}%). Triggering re-planning!"
@@ -594,6 +619,18 @@ def build_plan_candidates(day_classification, current_soc, battery_capacity,
                 avg_price_opt1 = 0.0
             else:
                 avg_price_opt1 = sum(s['price'] for s in opt1_slots_raw) / len(opt1_slots_raw)
+        elif opt1_strategy == "axle_flexibility":
+            # Maximize Axle VPP export (£1.00/kWh): pick cheapest pre-Axle slots, breaking ties
+            # LATEST-FIRST so charging runs right up to Axle T=0 (battery enters export at 100%,
+            # not drained down during an unguarded gap before the event!).
+            slots_for_axle = min(len(opt1_slots_raw), max(slots_needed_opt1 + 1, 2))
+            sorted_cheapest = sorted(
+                opt1_slots_raw,
+                key=lambda s: (s['price'], -s['start'].timestamp())
+            )[:slots_for_axle]
+            sorted_chronological = sorted(sorted_cheapest, key=lambda s: s['start'])
+            avg_price_opt1 = sum(s['price'] for s in sorted_chronological) / len(sorted_chronological)
+            blocks_opt1 = _merge_slot_blocks(sorted_chronological)
         else:
             sorted_cheapest = sorted(opt1_slots_raw, key=lambda s: s['price'])[:slots_needed_opt1]
             if cheap_offpeak_band:
@@ -907,13 +944,14 @@ def classify_day(upcoming_slots, imports, current_soc, battery_capacity, total_s
         for imp in imports if imp['slot']['start'].astimezone().hour < 16
     )
 
+    now_dt = upcoming_slots[0]['start'].astimezone() if upcoming_slots else datetime.now().astimezone()
+    is_daytime = 7 <= now_dt.hour < 16
     solar_self_sufficient = (
         daytime_solar_surplus_kwh >= available_capacity_kwh
         and available_capacity_kwh > 0.3
-        and total_solar_kwh >= 15.0
+        and total_solar_kwh >= (8.0 if is_daytime else 15.0)
     )
 
-    now_dt = upcoming_slots[0]['start'].astimezone() if upcoming_slots else datetime.now().astimezone()
     is_winter = is_winter_season(now_dt) and is_winter_full_charge_enabled()
 
     medium_solar_day = (
@@ -1107,8 +1145,9 @@ def _persist_plan_and_stats(
             'start': imp['slot']['start'].isoformat(),
             'end': imp['slot']['end'].isoformat(),
             'soc': round(soc_v, 1),
+            'charging': bool(is_chg),
         }
-        for imp, soc_v in zip(imports, planned_run['soc'])
+        for imp, soc_v, is_chg in zip(imports, planned_run['soc'], applied_mask)
     ]
 
     cur_state = load_state_fn()

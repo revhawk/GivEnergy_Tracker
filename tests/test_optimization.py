@@ -93,6 +93,7 @@ async def test_optimization_arbitrage_multi_slots(
 
 
 @pytest.mark.asyncio
+@patch('optimiser.get_load_kwh_for_slot', return_value=0.40)
 @patch('optimiser.fetch_live_octoplus_sessions', return_value=[])
 @patch('simulation.is_winter_full_charge_enabled', return_value=False)
 @patch('optimiser.set_inverter_charge_slots')
@@ -102,7 +103,7 @@ async def test_optimization_arbitrage_multi_slots(
 @patch('optimiser.fetch_agile_rates')
 @patch('optimiser.get_inverter_telemetry')
 async def test_optimization_deficit_non_contiguous_cheapest_slots(
-    mock_telemetry, mock_rates, mock_solar, mock_export, mock_select, mock_set_slots, mock_winter, mock_octoplus
+    mock_telemetry, mock_rates, mock_solar, mock_export, mock_select, mock_set_slots, mock_winter, mock_octoplus, mock_load
 ):
     # Setup 2 cheap slots separated by expensive slots (01:00 @ 11p, 02:00 @ 30p, 03:00 @ 11p)
     slots = [
@@ -113,7 +114,7 @@ async def test_optimization_deficit_non_contiguous_cheapest_slots(
     for h in range(4, 15):
         slots.append(_make_slot(h, 0, 25.0))
 
-    mock_telemetry.return_value = {"soc": 35, "pv_power": 0.0, "load_power": 800.0}
+    mock_telemetry.return_value = {"soc": 45, "pv_power": 0.0, "load_power": 800.0}
     mock_rates.return_value = slots
     mock_solar.return_value = ([], {})
     mock_export.return_value = 10.0  # Export threshold = 8.5p, so Agile rates (11p) don't trigger arbitrage
@@ -1487,6 +1488,108 @@ async def test_flexibility_monitors_mutation_boundaries():
          patch("optimiser.save_state") as mock_save:
         assert await simulation.check_octoplus_events() is False
         mock_save.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_light_monitor_skips_drift_during_active_charge_slot():
+    """Active charge slots (charging=True) must NOT trigger false downward drift re-plans,
+    and daily_stats must track min_soc_today / max_soc_today."""
+    import simulation
+
+    now_utc = datetime.now(timezone.utc)
+    today_str = datetime.now().astimezone().strftime("%Y-%m-%d")
+    saved_stats = {"date": today_str, "start_soc": 4}
+
+    def fake_load_stats():
+        return dict(saved_stats)
+
+    def fake_save_stats(d):
+        saved_stats.clear()
+        saved_stats.update(d)
+
+    active_charge_state = {
+        "planned_soc_schedule": [{
+            "start": (now_utc - timedelta(minutes=10)).isoformat(),
+            "end": (now_utc + timedelta(minutes=20)).isoformat(),
+            "soc": 79.0,
+            "charging": True,
+        }]
+    }
+    with patch("optimiser.get_inverter_telemetry", return_value={"soc": 59, "pv_power": 0.0, "load_power": 900.0}), \
+         patch("optimiser.load_state", return_value=active_charge_state), \
+         patch("optimiser.save_state"), \
+         patch("optimiser.load_daily_stats", side_effect=fake_load_stats), \
+         patch("optimiser.save_daily_stats", side_effect=fake_save_stats):
+        # 20% below planned 79%, but actively charging -> MUST NOT re-plan!
+        assert await simulation.run_light_monitor() is False
+        assert saved_stats["min_soc_today"] == 59
+        assert saved_stats["max_soc_today"] == 59
+
+
+def test_classify_day_sunny_winter_daytime_is_high_solar():
+    """On a sunny winter morning (08:46, 12.11 kWh remaining solar, 5.2 kWh surplus > 2.57 kWh deficit),
+    classify_day must return HIGH_SOLAR_SELF_CONSUMPTION so we don't waste 25.8p daytime grid power."""
+    from simulation import classify_day
+
+    morning = datetime(2026, 11, 29, 8, 30, tzinfo=timezone.utc)
+    slots = [{"start": morning + timedelta(minutes=30 * i), "end": morning + timedelta(minutes=30 * (i + 1)), "price": 25.8} for i in range(16)]
+    imports = [{"slot": s, "solar": 0.9, "load": 0.4} for s in slots]  # 8.0 kWh surplus > 2.57 kWh deficit
+    assert classify_day(slots, imports, current_soc=73.0, battery_capacity=9.52, total_solar_kwh=12.11, negative_slots=[]) == "HIGH_SOLAR_SELF_CONSUMPTION"
+
+    # Same solar total at 17:00 overnight planning in winter -> still LOW_SOLAR_GRID_PRECHARGE
+    evening = datetime(2026, 11, 29, 17, 0, tzinfo=timezone.utc)
+    eve_slots = [{"start": evening + timedelta(minutes=30 * i), "end": evening + timedelta(minutes=30 * (i + 1)), "price": 25.8} for i in range(16)]
+    eve_imports = [{"slot": s, "solar": 0.0, "load": 0.4} for s in eve_slots]
+    assert classify_day(eve_slots, eve_imports, current_soc=73.0, battery_capacity=9.52, total_solar_kwh=12.11, negative_slots=[]) == "LOW_SOLAR_GRID_PRECHARGE"
+
+
+def test_axle_precharge_holds_until_t0_and_exact_wakeup_slice():
+    """Axle pre-charge must hold right up to T=0 (ending at 15:00, not 14:00), and
+    compute_next_sleep_slice must shorten sleep to wake up on the exact Axle start second."""
+    from simulation import build_plan_candidates
+
+    base = datetime(2026, 11, 27, 13, 0, tzinfo=timezone.utc)
+    slots = []
+    for i in range(12):
+        st = base + timedelta(minutes=30 * i)
+        is_axle = (15 <= st.hour < 16)
+        slots.append({
+            "start": st,
+            "end": st + timedelta(minutes=30),
+            "price": 25.8,
+            "export_rate": 100.0 if is_axle else 10.7,
+            "is_power_down": False,
+            "is_power_up": False,
+            "is_axle_export": is_axle,
+        })
+
+    cands = build_plan_candidates(
+        day_classification="LOW_SOLAR_GRID_PRECHARGE",
+        current_soc=67.0,
+        battery_capacity=9.52,
+        upcoming_slots=slots,
+        total_solar_kwh=1.0,
+        solar_comparison={},
+        export_rate=10.7,
+        total_import_kwh=10.0,
+    )
+    opt1 = next(c for c in cands if c["id"] == 1)
+    assert opt1["strategy"] == "axle_flexibility"
+    assert opt1["target_soc"] == 100
+    # Must end right at 15:00 (Axle T=0), not leave an unguarded gap 14:00-15:00!
+    assert opt1["slots"][-1][1].astimezone(timezone.utc).hour == 15
+    assert opt1["slots"][-1][1].astimezone(timezone.utc).minute == 0
+
+    # Exact T=0 wakeup slice tests
+    now = datetime(2026, 11, 27, 14, 58, 0, tzinfo=timezone.utc)
+    ev_2m = {"start": now + timedelta(seconds=120), "import_export": "export"}
+    ev_10m = {"start": now + timedelta(seconds=600), "import_export": "export"}
+    ev_imp = {"start": now + timedelta(seconds=120), "import_export": "import"}
+    assert optimiser.compute_next_sleep_slice(300, 1800, ev_2m, now_utc=now) == 120
+    assert optimiser.compute_next_sleep_slice(300, 1800, ev_10m, now_utc=now) == 300
+    assert optimiser.compute_next_sleep_slice(300, 1800, ev_imp, now_utc=now) == 300
+    assert optimiser.compute_next_sleep_slice(300, 100, ev_2m, now_utc=now) == 100
+
 
 
 

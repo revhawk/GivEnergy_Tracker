@@ -7,9 +7,10 @@ Re-exports domain functions to preserve single facade interface across test suit
 
 import os
 import sys
+import math
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 # Single source of truth for the add-on version
 from version import __version__
@@ -204,6 +205,22 @@ async def run_end_of_day_audit():
     return summary_stats
 
 
+def compute_next_sleep_slice(sub_interval_sec, remaining_sec, axle_event=None, now_utc=None):
+    """Compute the next sleep duration in seconds.
+
+    Normally returns min(sub_interval_sec, remaining_sec). When an upcoming Axle VPP export
+    starts within the next slice, shortens the sleep to wake up right at T=0 so /forceExport
+    fires on the exact start second (capturing all 60/60 minutes of £1.00/kWh export).
+    """
+    base_slice = max(1, min(int(sub_interval_sec), int(remaining_sec)))
+    if axle_event and axle_event.get('start') and axle_event.get('import_export', 'export') == 'export':
+        now = now_utc or datetime.now(timezone.utc)
+        secs_to_start = (axle_event['start'] - now).total_seconds()
+        if 0 < secs_to_start < base_slice:
+            return max(1, int(math.ceil(secs_to_start)))
+    return base_slice
+
+
 # ── Main Daemon Loop ─────────────────────────────────────────────────────────
 async def main():
     """Daemon execution loop managing daily plan triggers, drift checks, and sleep intervals."""
@@ -298,6 +315,7 @@ async def main():
     plan_hour = int(os.environ.get('DAILY_PLAN_HOUR', '17'))
     audit_hour = int(os.environ.get('DAILY_AUDIT_HOUR', '23'))
     is_startup = True
+    skip_next_light_monitor = False
     logging.info(f"Scheduling: daily plan at {plan_hour:02d}:00, audit at {audit_hour:02d}:00 (local time).")
 
     while True:
@@ -362,6 +380,8 @@ async def main():
                     logging.debug(f"Octopus rewards wheel/scratchcard check notice: {_e_octo}")
 
                 is_startup = False
+            elif skip_next_light_monitor:
+                skip_next_light_monitor = False
             else:
                 replan_needed = await run_light_monitor()
                 if replan_needed:
@@ -390,7 +410,15 @@ async def main():
         logging.info(f"Sleeping for {interval} minutes{poll_desc}...")
 
         while elapsed_sec < total_sleep_sec:
-            slice_sec = min(sub_interval_sec, total_sleep_sec - elapsed_sec)
+            upcoming_axle = None
+            if is_axle_enabled():
+                try:
+                    upcoming_axle = fetch_axle_event()
+                except Exception:
+                    upcoming_axle = None
+            slice_sec = compute_next_sleep_slice(
+                sub_interval_sec, total_sleep_sec - elapsed_sec, upcoming_axle
+            )
             await asyncio.sleep(slice_sec)
             elapsed_sec += slice_sec
 
@@ -416,7 +444,8 @@ async def main():
                             state['last_plan_at'] = _last_plan.get('at')
                             state['last_plan_date'] = today_str
                             save_state(state)
-                        # Re-sync loop: break sleep early so new plan is active immediately
+                        # Re-sync loop: break sleep early and skip redundant same-tick light monitor
+                        skip_next_light_monitor = True
                         break
                 except Exception as _e_flex:
                     logging.warning(f"Flexibility intraday monitor error: {_e_flex}")

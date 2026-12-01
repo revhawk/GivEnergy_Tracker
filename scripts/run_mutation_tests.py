@@ -59,6 +59,12 @@ SUITES = {
         (80, 265),
         45,
     ),
+    "optimiser_wakeup": (
+        "ha-addon/optimiser.py",
+        ["tests/test_optimization.py"],
+        (205, 230),
+        20,
+    ),
 }
 
 
@@ -164,7 +170,7 @@ def main():
     if args.module == "all":
         selected = list(SUITES.keys())
     elif args.module == "smoke":
-        selected = ["hive", "simulation_helpers", "rewards"]
+        selected = ["hive", "simulation_helpers", "optimiser_wakeup", "rewards"]
     else:
         selected = [args.module]
     total_k = 0

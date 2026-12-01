@@ -292,3 +292,37 @@ class TestHiveContract:
         # Electric pre-charge -> True (safe to pause gas)
         assert hive.should_suppress_gas_hot_water(solar_today_kwh=0.0, grid_charged_overnight=True) is True
 
+
+class TestDailyAuditAndScheduleContracts:
+    def test_daily_summary_prompt_includes_soc_range_contract(self):
+        from unittest.mock import MagicMock, patch
+        import llm
+
+        fake_client = MagicMock()
+        fake_msg = MagicMock()
+        fake_msg.content = "**DAILY SUMMARY**\nGreat day."
+        fake_choice = MagicMock(message=fake_msg)
+        fake_client.chat.completions.create.return_value = MagicMock(choices=[fake_choice])
+
+        stats = {
+            "date": "2026-12-01",
+            "start_soc": 4,
+            "end_soc": 4,
+            "min_soc_today": 4,
+            "max_soc_today": 100,
+            "runs": 48,
+            "solar_kwh_forecast": 6.5,
+            "iboost_kwh_forecast": 0.0,
+            "total_charged_kwh": 9.1,
+            "negative_rate_kwh": 0.0,
+            "min_rate_seen": 15.56,
+            "max_rate_seen": 35.99,
+            "charge_windows": [],
+        }
+        with patch.object(llm, "_openai_client", fake_client):
+            res = llm.generate_daily_summary(stats)
+            assert res is not None
+            sent_prompt = fake_client.chat.completions.create.call_args[1]["messages"][0]["content"]
+            assert "Daily SoC range: 4% – 100%" in sent_prompt
+
+

@@ -300,12 +300,20 @@ def generate_daily_summary(stats):
     min_r_str = f"{min_r:.2f}" if min_r != float('inf') else "n/a"
     max_r_str = f"{max_r:.2f}" if max_r != float('-inf') else "n/a"
 
+    min_soc_day = stats.get('min_soc_today')
+    max_soc_day = stats.get('max_soc_today')
+    soc_range_line = (
+        f"Daily SoC range: {min_soc_day}% – {max_soc_day}%\n"
+        if min_soc_day is not None and max_soc_day is not None else ""
+    )
+
     prompt = (
         f"You are a UK home energy cost optimisation AI reviewing a full day of battery management.\n\n"
         f"DATE: {date}\n\n"
         f"=== BATTERY ===\n"
         f"Starting SoC: {stats.get('start_soc', '?')}%\n"
         f"Ending SoC:   {stats.get('end_soc', '?')}%\n"
+        f"{soc_range_line}"
         f"Optimiser runs today: {stats.get('runs', 0)} (every 30 min)\n\n"
         f"=== ENERGY ===\n"
         f"Peak solar forecast seen: {stats.get('solar_kwh_forecast', 0):.1f} kWh\n"
