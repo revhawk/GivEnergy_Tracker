@@ -364,18 +364,38 @@ async def run_light_monitor():
                 )
 
         if current_planned is not None:
-            drift = abs(realtime_soc - current_planned)
-            if is_active_charge_slot and realtime_soc <= current_planned:
+            has_upcoming_charge = any(
+                item.get('charging')
+                and now_utc <= parse_iso_fn(item['start']) < now_utc + timedelta(hours=6)
+                for item in planned_schedule
+            )
+            pos_drift_threshold = float(
+                getattr(config, 'SOC_POSITIVE_DRIFT_THRESHOLD_PCT', 25.0) if config else 25.0
+            )
+            action, drift = evaluate_soc_drift(
+                realtime_soc=realtime_soc,
+                current_planned=current_planned,
+                is_active_charge_slot=is_active_charge_slot,
+                drift_threshold=drift_threshold,
+                positive_drift_threshold=pos_drift_threshold,
+                has_upcoming_charge_slots=has_upcoming_charge,
+            )
+            if action == "skip_charging":
                 logging.info(
                     f"⏰ [{now_time_str}] ⚡ Active charge slot in progress: live SoC ({realtime_soc}%) "
                     f"climbing toward slot target ({current_planned:.0f}%) — skipping mid-charge drift re-plan."
                 )
-            elif drift > drift_threshold:
+            elif action == "replan":
                 logging.warning(
                     f"⏰ [{now_time_str}] ⚡ SoC DRIFT ALERT: real-time SoC ({realtime_soc}%) vs planned SoC ({current_planned:.0f}%) "
                     f"differs by {drift:.1f}% (> threshold {drift_threshold:.1f}%). Triggering re-planning!"
                 )
                 return True
+            elif action == "skip_positive_surplus":
+                logging.info(
+                    f"⏰ [{now_time_str}] Battery SoC: {realtime_soc}% vs planned {current_planned:.0f}% "
+                    f"(+{drift:.1f}% surplus <= +{pos_drift_threshold:.1f}% threshold, no upcoming grid charge) — no re-planning needed"
+                )
             else:
                 logging.info(
                     f"⏰ [{now_time_str}] Battery SoC: {realtime_soc}% vs planned {current_planned:.0f}% "
@@ -396,6 +416,49 @@ async def run_light_monitor():
     except Exception as e:
         logging.warning(f"Monitor read failed: {e}")
         return False
+
+
+def evaluate_soc_drift(realtime_soc, current_planned, is_active_charge_slot=False,
+                       drift_threshold=15.0, positive_drift_threshold=25.0,
+                       has_upcoming_charge_slots=False):
+    """Decide whether real-time vs planned SoC drift should trigger a re-plan.
+
+    Returns (action, abs_drift) where action is one of:
+    - 'skip_charging': active grid charge slot climbing toward target
+    - 'skip_positive_surplus': battery is ahead of plan with no upcoming grid charge to cancel
+    - 'replan': drift exceeds threshold and requires re-planning
+    - 'ok': within threshold
+    """
+    signed_drift = realtime_soc - current_planned
+    abs_drift = abs(signed_drift)
+    if is_active_charge_slot and realtime_soc <= current_planned:
+        return "skip_charging", abs_drift
+    if signed_drift > 0 and not has_upcoming_charge_slots:
+        if signed_drift > positive_drift_threshold:
+            return "replan", abs_drift
+        if signed_drift > drift_threshold:
+            return "skip_positive_surplus", abs_drift
+        return "ok", abs_drift
+    if abs_drift > drift_threshold:
+        return "replan", abs_drift
+    return "ok", abs_drift
+
+
+def compute_slots_needed(kwh_needed, max_charge_kwh_per_slot, first_slot=None, now_utc=None):
+    """Calculate half-hour slots needed, compensating for elapsed minutes in an active first slot."""
+    if kwh_needed <= 0 or max_charge_kwh_per_slot <= 0:
+        return 0
+    extra_kwh = 0.0
+    if first_slot is not None:
+        now = now_utc or datetime.now(timezone.utc)
+        s_start = first_slot['start']
+        s_end = first_slot['end']
+        if s_start < now < s_end:
+            slot_secs = (s_end - s_start).total_seconds()
+            elapsed_secs = (now - s_start).total_seconds()
+            if slot_secs > 0 and elapsed_secs > 60:
+                extra_kwh = max_charge_kwh_per_slot * (elapsed_secs / slot_secs)
+    return math.ceil((kwh_needed + extra_kwh) / max_charge_kwh_per_slot)
 
 
 def _merge_slot_blocks(slot_list):
@@ -600,13 +663,20 @@ def build_plan_candidates(day_classification, current_soc, battery_capacity,
         kwh_opt1 = min(max(0.0, (target_soc_opt1 - (current_soc if now_dt.hour < 16 else 10)) / 100.0 * battery_capacity), effective_headroom)
 
     # In winter mode (LOW_SOLAR_GRID_PRECHARGE), always cover the ENTIRE cheapest off-peak window
-    # (e.g. Flux 02:00-05:00 @ 15.6p) so the battery charges to 100% AND the house runs off cheap grid power.
+    # (e.g. Flux 02:00-05:00 @ 15.6p) — including during daytime re-plans so tomorrow's off-peak
+    # stays armed and Option 1 vs Option 4 24h simulations compare apples-to-apples.
     cheap_offpeak_band = (
-        _find_cheap_offpeak_band(opt1_slots_raw, upcoming_slots)
-        if (is_winter and day_classification == "LOW_SOLAR_GRID_PRECHARGE" and not (7 <= now_dt.hour < 16)) else []
+        _find_cheap_offpeak_band(
+            upcoming_slots if (7 <= now_dt.hour < 16) else opt1_slots_raw,
+            upcoming_slots
+        )
+        if (is_winter and day_classification == "LOW_SOLAR_GRID_PRECHARGE") else []
     )
 
-    slots_needed_opt1 = math.ceil(kwh_opt1 / max_charge_kwh_per_slot) if kwh_opt1 > 0 else 0
+    first_opt1_slot = opt1_slots_raw[0] if opt1_slots_raw else None
+    slots_needed_opt1 = compute_slots_needed(
+        kwh_opt1, max_charge_kwh_per_slot, first_slot=first_opt1_slot
+    ) if kwh_opt1 > 0 else 0
     slots_needed_opt1 = min(slots_needed_opt1, len(opt1_slots_raw))
 
     slots_opt1 = []

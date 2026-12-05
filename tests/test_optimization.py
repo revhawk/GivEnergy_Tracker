@@ -1591,6 +1591,177 @@ def test_axle_precharge_holds_until_t0_and_exact_wakeup_slice():
     assert optimiser.compute_next_sleep_slice(300, 100, ev_2m, now_utc=now) == 100
 
 
+def test_compute_slots_needed_compensates_partial_first_slot():
+    """Partial first-slot cutoff fix: elapsed minutes in slot 0 add compensation so target SoC is reached."""
+    from simulation import compute_slots_needed
+
+    s_start = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+    s_end = datetime(2026, 12, 5, 10, 30, 0, tzinfo=timezone.utc)
+    slot0 = {"start": s_start, "end": s_end}
+
+    assert compute_slots_needed(0.0, 1.5, first_slot=slot0, now_utc=s_start) == 0
+    assert compute_slots_needed(3.0, 0.0, first_slot=slot0, now_utc=s_start) == 0
+    # At exact start (0s elapsed) -> 3.0 kWh / 1.5 kWh = 2 slots
+    assert compute_slots_needed(3.0, 1.5, first_slot=slot0, now_utc=s_start) == 2
+    # At 30s elapsed (<= 60s guard) -> still 2 slots
+    assert compute_slots_needed(3.0, 1.5, first_slot=slot0, now_utc=s_start + timedelta(seconds=30)) == 2
+    # At 10m elapsed (33% of slot 0 lost) -> needs 3 slots to reach 3.0 kWh
+    assert compute_slots_needed(3.0, 1.5, first_slot=slot0, now_utc=s_start + timedelta(minutes=10)) == 3
+    # Future slot (now < start) -> no extra compensation
+    assert compute_slots_needed(3.0, 1.5, first_slot=slot0, now_utc=s_start - timedelta(minutes=5)) == 2
+
+
+def test_evaluate_soc_drift_asymmetric_positive_vs_negative():
+    """Positive SoC surplus drift (e.g. 87% vs 70% at 13:39) must not trigger unnecessary re-plans
+    when no upcoming grid-charge slots exist, while negative drift > 15% still re-plans immediately."""
+    from simulation import evaluate_soc_drift
+
+    # Reproduces 2026-12-05 13:39: 87.5% actual vs 70% planned (+17.5%), no upcoming grid charge
+    action, drift = evaluate_soc_drift(87.5, 70.0, is_active_charge_slot=False, has_upcoming_charge_slots=False)
+    assert action == "skip_positive_surplus"
+    assert drift == pytest.approx(17.5)
+
+    # Same +17.5% positive drift WITH upcoming charge slots -> replan to shorten/cancel grid charge
+    action, _ = evaluate_soc_drift(87.5, 70.0, is_active_charge_slot=False, has_upcoming_charge_slots=True)
+    assert action == "replan"
+
+    # Large positive drift > 25% even without upcoming charge slots -> replan
+    action, _ = evaluate_soc_drift(96.0, 70.0, is_active_charge_slot=False, has_upcoming_charge_slots=False)
+    assert action == "replan"
+
+    # Negative drift > 15% -> always replan to protect against peak collapse
+    action, drift = evaluate_soc_drift(54.0, 70.0, is_active_charge_slot=False, has_upcoming_charge_slots=False)
+    assert action == "replan"
+    assert drift == pytest.approx(16.0)
+
+    # Active charge slot climbing -> skip_charging
+    action, _ = evaluate_soc_drift(51.0, 71.0, is_active_charge_slot=True)
+    assert action == "skip_charging"
+
+    # Small drift <= 15% -> ok
+    action, _ = evaluate_soc_drift(80.0, 70.0, is_active_charge_slot=False, has_upcoming_charge_slots=False)
+    assert action == "ok"
+
+
+def test_compute_aligned_sleep_seconds_prevents_clock_drift():
+    """Wall-clock aligned sleep wakes punctually on :00/:30 boundaries instead of drifting."""
+    # Finished at 10:08:28 -> 21m 32s (1292s) until 10:30:00
+    t1 = datetime(2026, 12, 5, 10, 8, 28, tzinfo=timezone.utc)
+    assert optimiser.compute_aligned_sleep_seconds(30, now_utc=t1) == 1292
+
+    # Finished at 16:30:06 -> 29m 54s (1794s) until 17:00:00
+    t2 = datetime(2026, 12, 5, 16, 30, 6, tzinfo=timezone.utc)
+    assert optimiser.compute_aligned_sleep_seconds(30, now_utc=t2) == 1794
+
+    # Finished 10s before boundary (< 15s guard) -> skip rapid double-wake, sleep 30m 10s (1810s)
+    t3 = datetime(2026, 12, 5, 16, 59, 50, tzinfo=timezone.utc)
+    assert optimiser.compute_aligned_sleep_seconds(30, now_utc=t3) == 1810
+
+    # Exact 15s boundary (not < 15) -> returns 15s (kills Lt->LtE mutant)
+    t_exact15 = datetime(2026, 12, 5, 16, 59, 45, tzinfo=timezone.utc)
+    assert optimiser.compute_aligned_sleep_seconds(30, now_utc=t_exact15) == 15
+
+    # Exact boundary -> full 1800s
+    t4 = datetime(2026, 12, 5, 17, 0, 0, tzinfo=timezone.utc)
+    assert optimiser.compute_aligned_sleep_seconds(30, now_utc=t4) == 1800
+
+
+@pytest.mark.asyncio
+async def test_run_light_monitor_positive_drift_with_and_without_upcoming_charge(monkeypatch, caplog):
+    """End-to-end regression + mutation test for run_light_monitor positive-drift handling."""
+    import logging
+    from simulation import run_light_monitor
+
+    now_utc = datetime.now(timezone.utc)
+    cur_slot = {
+        "start": (now_utc - timedelta(minutes=10)).isoformat(),
+        "end": (now_utc + timedelta(minutes=20)).isoformat(),
+        "soc": 70.0,
+        "charging": False,
+    }
+    future_non_charging = {
+        "start": (now_utc + timedelta(hours=2)).isoformat(),
+        "end": (now_utc + timedelta(hours=2, minutes=30)).isoformat(),
+        "soc": 50.0,
+        "charging": False,
+    }
+    future_charging = {
+        "start": (now_utc + timedelta(hours=2)).isoformat(),
+        "end": (now_utc + timedelta(hours=2, minutes=30)).isoformat(),
+        "soc": 80.0,
+        "charging": True,
+    }
+
+    async def fake_telemetry():
+        return {"soc": 87.5, "pv_power": 100.0, "load_power": 500.0}
+
+    async def fake_false(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(optimiser, "get_inverter_telemetry", fake_telemetry)
+    monkeypatch.setattr(optimiser, "check_axle_events", fake_false)
+    monkeypatch.setattr(optimiser, "check_octoplus_events", fake_false)
+    monkeypatch.setattr(optimiser, "save_state", lambda s: None)
+    monkeypatch.setattr(optimiser, "save_daily_stats", lambda s: None)
+    monkeypatch.setattr(optimiser, "load_daily_stats", lambda: {})
+
+    # Case 1: +17.5% surplus with NO upcoming charging slot -> must NOT replan and must log surplus message
+    monkeypatch.setattr(optimiser, "load_state", lambda: {"planned_soc_schedule": [cur_slot, future_non_charging]})
+    with caplog.at_level(logging.INFO):
+        caplog.clear()
+        replan = await run_light_monitor()
+    assert replan is False
+    assert "surplus <=" in caplog.text
+
+    # Case 2: +17.5% surplus WITH an upcoming charging slot 2h ahead -> MUST replan to cancel/shorten charge
+    monkeypatch.setattr(optimiser, "load_state", lambda: {"planned_soc_schedule": [cur_slot, future_charging]})
+    replan_with_upcoming = await run_light_monitor()
+    assert replan_with_upcoming is True
+
+
+def test_daytime_winter_opt1_includes_overnight_offpeak_band():
+    """During winter daytime runs (e.g. 10:08 on Flux), Option 1 must include both the daytime
+    peak-protection top-up AND tomorrow's 02:00-05:00 cheap off-peak band."""
+    from simulation import build_plan_candidates
+
+    base = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+    slots = []
+    for i in range(48):
+        st = base + timedelta(minutes=30 * i)
+        if 2 <= st.hour < 5:
+            price, exp = 15.6, 5.0
+        elif 16 <= st.hour < 19:
+            price, exp = 36.0, 29.18
+        else:
+            price, exp = 25.8, 10.7
+        slots.append({
+            "start": st,
+            "end": st + timedelta(minutes=30),
+            "price": price,
+            "export_rate": exp,
+            "is_power_down": False,
+            "is_power_up": False,
+            "is_axle_export": False,
+        })
+
+    cands = build_plan_candidates(
+        day_classification="LOW_SOLAR_GRID_PRECHARGE",
+        current_soc=35.0,
+        battery_capacity=9.52,
+        upcoming_slots=slots,
+        total_solar_kwh=4.0,
+        solar_comparison={},
+        export_rate=10.7,
+        total_import_kwh=20.0,
+    )
+    opt1 = next(c for c in cands if c["id"] == 1)
+    # Must contain both daytime top-up (starting 10:00) AND overnight 02:00-05:00 off-peak block
+    block_hours = [(s.astimezone(timezone.utc).hour, e.astimezone(timezone.utc).hour) for s, e in opt1["slots"]]
+    assert any(sh == 10 for sh, _ in block_hours), f"Expected daytime top-up block, got {block_hours}"
+    assert (2, 5) in block_hours, f"Expected overnight 02:00-05:00 off-peak block, got {block_hours}"
+
+
+
 
 
 

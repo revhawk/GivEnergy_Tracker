@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.0.25.16] - 2026-12-05
+
+### Added
+- **Wall-Clock Aligned Daemon Sleep (`optimiser.py`)**:
+  - Added `compute_aligned_sleep_seconds()` so 30-minute monitor cycles align to exact `:00` / `:30` wall-clock boundaries instead of drifting ~6–10s per cycle (keeping the scheduled `17:00` daily run punctual instead of drifting to `17:10`, while preserving exact Axle VPP `T=0` sub-slice wakeups).
+- **Partial First-Slot Charge Compensation (`simulation.py`)**:
+  - Added `compute_slots_needed()` to compensate for elapsed minutes when a charge block starts mid-slot, preventing daytime top-ups from cutting off early at ~94% instead of reaching 100% SoC.
+- **Asymmetric Positive SoC Drift Evaluation (`simulation.py`)**:
+  - Added `evaluate_soc_drift()` so positive surplus drift (battery ahead of plan, e.g. `+17.5%` with no upcoming daytime grid-charge slots to cancel) uses a relaxed `+25%` threshold (`SOC_POSITIVE_DRIFT_THRESHOLD_PCT`), eliminating unnecessary daytime re-plans and `25.8p/kWh` top-ups while keeping `-15%` fast protection against peak collapse.
+
+### Fixed
+- **Winter Daytime Option 1 Off-Peak Continuity (`simulation.py`)**:
+  - Included tomorrow's cheapest off-peak band (`02:00–05:00` @ `15.6p/kWh` on Flux) in daytime winter Option 1 (`LOW_SOLAR_GRID_PRECHARGE`) so overnight charging stays pre-armed all day and Option 1 vs Option 4 24-hour simulations compare apples-to-apples without misleading `[SHADOW]` cost gaps.
+
+### Senior Developer Review
+- **Real-World Telemetry Hardening**: Directly addresses all 4 edge cases observed in live `2026-12-05` logs (partial-slot 94% cutoff, `13:39` positive-drift re-plan, `10:08 → 17:10` clock drift, and daytime Option 1 vs Option 4 comparison skew) with pure, side-effect-free helper functions and 4 dedicated regression tests.
+- **Verification**: Full pre-commit verification gate (`scripts/verify_commit.py`, including AST mutation smoke gate) and all 235 pytest tests passed 100%.
+
 ## [1.0.25.15] - 2026-12-01
 
 ### Added

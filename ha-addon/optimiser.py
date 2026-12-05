@@ -205,6 +205,22 @@ async def run_end_of_day_audit():
     return summary_stats
 
 
+def compute_aligned_sleep_seconds(interval_minutes, now_utc=None):
+    """Compute seconds until the next wall-clock boundary for interval_minutes.
+
+    Prevents cumulative clock drift across 30-minute cycles (e.g. wakes on :00/:30
+    so scheduled 17:00 daily plans fire punctually instead of drifting to 17:10).
+    """
+    interval_sec = max(60, int(interval_minutes) * 60)
+    now = now_utc or datetime.now(timezone.utc)
+    secs_into_day = now.hour * 3600 + now.minute * 60 + now.second
+    remainder = secs_into_day % interval_sec
+    wait_sec = interval_sec - remainder
+    if wait_sec < 15:
+        wait_sec += interval_sec
+    return int(wait_sec)
+
+
 def compute_next_sleep_slice(sub_interval_sec, remaining_sec, axle_event=None, now_utc=None):
     """Compute the next sleep duration in seconds.
 
@@ -402,12 +418,12 @@ async def main():
             logging.info("RUN_ONCE is enabled. Exiting.")
             break
 
-        total_sleep_sec = interval * 60
+        total_sleep_sec = compute_aligned_sleep_seconds(interval)
         sub_interval_sec = int(os.environ.get('AXLE_POLL_INTERVAL_SECONDS', getattr(config, 'AXLE_POLL_INTERVAL_SECONDS', 300) if config else 300))
         elapsed_sec = 0
 
         poll_desc = f" (monitoring Axle & Octoplus every {sub_interval_sec // 60}m)"
-        logging.info(f"Sleeping for {interval} minutes{poll_desc}...")
+        logging.info(f"Sleeping for {total_sleep_sec // 60}m {total_sleep_sec % 60}s until next :{interval:02d} boundary{poll_desc}...")
 
         while elapsed_sec < total_sleep_sec:
             upcoming_axle = None
