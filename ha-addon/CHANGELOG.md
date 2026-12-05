@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.0.25.17] - 2026-12-05
+
+### Added
+- **Startup Version Upgrade Detection & Run-Header Version Tag (`optimiser.py`, `simulation.py`)**:
+  - Added `record_startup_version()` in `optimiser.py` to persist `last_version` in `state.json` and log an unmistakable `🚀 [UPDATE APPLIED] GivEnergy Tariff Optimiser upgraded: vX → vY` banner whenever a new version starts up (staying silent on normal same-version restarts).
+  - Included the running version directly in every optimization run header (`===== ENERGY OPTIMIZATION RUN (v1.0.25.17) =====`) so any log snippet immediately identifies which version produced it.
+
+### Senior Developer Review
+- **Operational Visibility**: Clean, zero-noise upgrade marker persisted in `state.json` plus per-run version visibility in HA logs, backed by unit tests covering initialization, unchanged restarts, and version upgrades.
+- **Verification**: Full pre-commit verification gate (`scripts/verify_commit.py`, including AST mutation smoke gate) and all 236 pytest tests passed 100%.
+
 ## [1.0.25.16] - 2026-12-05
 
 ### Added

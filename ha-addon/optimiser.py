@@ -205,6 +205,35 @@ async def run_end_of_day_audit():
     return summary_stats
 
 
+def record_startup_version(current_version, load_state_fn=load_state, save_state_fn=save_state):
+    """Compare current_version against persisted last_version in state.json and log upgrades.
+
+    Returns (status, previous_version) where status is 'upgraded', 'initialized', or 'unchanged'.
+    """
+    try:
+        st = load_state_fn()
+        if not isinstance(st, dict):
+            st = {}
+    except Exception:
+        st = {}
+    prev_version = st.get('last_version')
+    if prev_version == current_version:
+        return "unchanged", prev_version
+    if prev_version:
+        logging.info(f"🚀 [UPDATE APPLIED] GivEnergy Tariff Optimiser upgraded: v{prev_version} → v{current_version}")
+        status = "upgraded"
+    else:
+        logging.info(f"ℹ️ [VERSION TRACKING] Initialized version baseline: v{current_version}")
+        status = "initialized"
+    st['last_version'] = current_version
+    st['last_updated_at'] = datetime.now(timezone.utc).isoformat()
+    try:
+        save_state_fn(st)
+    except Exception:
+        pass
+    return status, prev_version
+
+
 def compute_aligned_sleep_seconds(interval_minutes, now_utc=None):
     """Compute seconds until the next wall-clock boundary for interval_minutes.
 
@@ -274,6 +303,7 @@ async def main():
     logging.info("========================================")
     logging.info(f"  GivEnergy Tariff Optimiser v{__version__}")
     logging.info("========================================")
+    record_startup_version(__version__)
 
     # Auto-detect GivEnergy inverter hardware specs from GivTCP (/getCache)
     inv_caps = get_inverter_capabilities(use_cache=False)

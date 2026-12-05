@@ -1761,6 +1761,41 @@ def test_daytime_winter_opt1_includes_overnight_offpeak_band():
     assert (2, 5) in block_hours, f"Expected overnight 02:00-05:00 off-peak block, got {block_hours}"
 
 
+def test_record_startup_version_logs_upgrade_and_persists(caplog):
+    """Startup version tracking must log first baseline, highlight upgrades, and stay quiet on restarts."""
+    import logging
+
+    store = {}
+
+    def fake_load():
+        return dict(store)
+
+    def fake_save(d):
+        store.clear()
+        store.update(d)
+
+    with caplog.at_level(logging.INFO):
+        caplog.clear()
+        status, prev = optimiser.record_startup_version("1.0.25.16", fake_load, fake_save)
+        assert status == "initialized" and prev is None
+        assert store["last_version"] == "1.0.25.16"
+        assert "Initialized version baseline: v1.0.25.16" in caplog.text
+
+        # Same version on normal restart -> unchanged, no upgrade banner
+        caplog.clear()
+        status2, prev2 = optimiser.record_startup_version("1.0.25.16", fake_load, fake_save)
+        assert status2 == "unchanged" and prev2 == "1.0.25.16"
+        assert "UPDATE APPLIED" not in caplog.text
+
+        # New version after update -> upgraded banner logged + persisted
+        caplog.clear()
+        status3, prev3 = optimiser.record_startup_version("1.0.25.17", fake_load, fake_save)
+        assert status3 == "upgraded" and prev3 == "1.0.25.16"
+        assert store["last_version"] == "1.0.25.17"
+        assert "UPDATE APPLIED" in caplog.text and "v1.0.25.16 → v1.0.25.17" in caplog.text
+
+
+
 
 
 

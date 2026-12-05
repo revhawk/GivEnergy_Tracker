@@ -17,6 +17,7 @@ except ImportError:
     config = None
 
 import state
+from version import __version__
 
 AXLE_EXPORT_ARM_LEAD_MINUTES = 10  # Arm Timed Export only within 10m of Axle start so Eco mode covers peak & Power Down
 FLEX_EVENT_NOTIFY_LEAD_MINUTES = 20  # Send HA/mobile heads-up ~15-20m before Axle VPP or Power Down starts
@@ -1292,7 +1293,7 @@ def _persist_plan_and_stats(
 
 async def run_optimization():
     """Main Optimization Engine pipeline: ingest -> simulate -> classify -> score -> select -> apply -> persist."""
-    logging.info("===== ENERGY OPTIMIZATION RUN =====")
+    logging.info(f"===== ENERGY OPTIMIZATION RUN (v{__version__}) =====")
 
     opt = _op()
     fetch_agile_fn = getattr(opt, 'fetch_agile_rates', tariffs.fetch_agile_rates)
